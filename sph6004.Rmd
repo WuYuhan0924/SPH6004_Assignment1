@@ -1,0 +1,255 @@
+---
+title: "SPH6004 individual assessment_WYH"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-02-27"
+---
+# usage library
+```{r}
+library(tidyverse)
+library(caret)
+library(glmnet)
+library(randomForest)
+library(kernlab)
+library(pROC)
+library(ranger)
+library(ggplot2)
+```
+#import dataset
+```{r}
+setwd("~/Desktop/SPH6004/individual assessment")
+df <- read.csv("Assignment1_mimic dataset.csv")
+```
+
+#data clean
+```{r}
+# data leakage and clinical relevance
+table(df$icu_death_flag, df$hospital_expire_flag, useNA = "always")
+
+df_clean <- df %>% 
+  select(
+    -subject_id, -hadm_id, -stay_id, -intime, -outtime, -deathtime, -hospital_expire_flag, -los, -last_careunit
+  )
+
+# race
+df_clean <- df_clean %>%
+  mutate(race = case_when(
+    grepl("WHITE", race, ignore.case = TRUE) ~ "WHITE",
+    grepl("BLACK", race, ignore.case = TRUE) ~ "BLACK",
+    grepl("HISPANIC|LATINO|SOUTH AMERICAN", race, ignore.case = TRUE) ~ "HISPANIC/LATINO",
+    grepl("ASIAN", race, ignore.case = TRUE) ~ "ASIAN",
+    grepl("PORTUGUESE", race, ignore.case = TRUE) ~ "WHITE", 
+    TRUE ~ "OTHER/UNKNOWN"
+  ))
+df_clean$race <- as.factor(df_clean$race)
+table(df_clean$race, useNA = "always")
+
+# language
+df_clean$language <- ifelse(df_clean$language == "English", "ENGLISH", "NON-ENGLISH")
+table(df_clean$language, useNA = "always")
+
+# marital status
+df_clean$marital_status <- ifelse(df_clean$marital_status == "" | is.na(df_clean$marital_status), 
+                                  "UNKNOWN", df_clean$marital_status)
+table(df_clean$marital_status, useNA = "always")
+
+# insurance
+df_clean$insurance <- case_when(
+  df_clean$insurance == "" ~ "Other", 
+  is.na(df_clean$insurance) ~ "Other",
+  df_clean$insurance == "No charge" ~ "Other",
+  TRUE ~ df_clean$insurance
+)
+table(df_clean$insurance, useNA = "always")
+
+# first careunit
+main_units <- c("Cardiac Vascular Intensive Care Unit (CVICU)", "Coronary Care Unit (CCU)", "Medical Intensive Care Unit (MICU)", "Medical/Surgical Intensive Care Unit (MICU/SICU)", "Surgical Intensive Care Unit (SICU)", "Trauma SICU (TSICU)", "Neuro Surgical Intensive Care Unit (Neuro SICU)", "Neuro Intermediate", "Neuro Stepdown")
+df_clean$first_careunit <- ifelse(df_clean$first_careunit %in% main_units, 
+                                 df_clean$first_careunit, "OTHER ICU")
+table(df_clean$first_careunit, useNA = "always")
+
+# change variable types to Factor
+df_clean <- df_clean %>% mutate(across(where(is.character), as.factor))
+
+# outcome
+table(df_clean$icu_death_flag, useNA = "always")
+df_clean$icu_death_flag <- factor(df_clean$icu_death_flag, 
+                                  levels = c(0, 1), 
+                                  labels = c("Alive", "Dead"))
+table(df_clean$icu_death_flag, useNA = "always")
+
+# data missing
+df_clean <- df_clean[, colMeans(is.na(df_clean)) < 0.5]
+df_clean <- df_clean %>% mutate(across(where(is.numeric), ~ifelse(is.na(.), median(., na.rm = TRUE), .)))
+```
+
+# feature selection
+```{r}
+x <- model.matrix(icu_death_flag ~ ., df_clean)[,-1]
+y <- df_clean$icu_death_flag
+
+# LASSO regression
+set.seed(123)
+cv_lasso <- cv.glmnet(x, y, family = "binomial", alpha = 1)
+plot(cv_lasso) 
+
+# get the coefficients at the best lambda
+coef_info <- coef(cv_lasso, s = "lambda.min")
+important_features <- rownames(coef_info)[as.matrix(coef_info) != 0]
+important_features <- important_features[important_features != "(Intercept)"]
+
+print(paste("Selected Features Count:", length(important_features)))
+print(important_features)
+```
+# build final dataset
+```{r}
+raw_column_names <- colnames(df_clean)
+
+selected_raw_vars <- unique(unlist(lapply(important_features, function(lasso_feat) {
+  raw_column_names[sapply(raw_column_names, function(raw_col) grepl(paste0("^", raw_col), lasso_feat))]
+})))
+
+vars_to_exclude <- c("icu_death_flag") 
+final_feature_list <- setdiff(selected_raw_vars, vars_to_exclude)
+
+df_final <- df_clean[, c("icu_death_flag", final_feature_list)]
+
+colnames(df_final)
+```
+
+# build models
+```{r}
+# train and test data
+set.seed(123)
+trainIndex <- createDataPartition(df_final$icu_death_flag, p = .8, list = FALSE)
+train_data <- df_final[trainIndex, ]
+test_data  <- df_final[-trainIndex, ]
+
+# cross-validation
+fitControl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE, 
+  summaryFunction = twoClassSummary
+)
+
+# model1: logistic regression
+set.seed(123)
+model_lr <- train(
+  icu_death_flag ~ ., 
+  data = train_data, 
+  method = "glm", 
+  family = "binomial",
+  trControl = fitControl,
+  metric = "ROC"
+)
+
+# model2: randon forest
+set.seed(123)
+model_rf <- train(
+  icu_death_flag ~ ., 
+  data = train_data, 
+  method = "ranger", 
+  trControl = fitControl,
+  metric = "ROC",
+  importance = 'impurity'
+)
+
+# model3: SVM
+set.seed(123)
+model_svm <- train(
+  icu_death_flag ~ .,
+  data = train_data,
+  method = "svmRadial",
+  trControl = fitControl,
+  metric = "ROC"
+)
+```
+
+```{r}
+prob_lr_train  <- predict(model_lr,  train_data, type = "prob")$Dead
+prob_rf_train  <- predict(model_rf,  train_data, type = "prob")$Dead
+prob_svm_train <- predict(model_svm, train_data, type = "prob")$Dead
+
+cat("\n--- Training Set AUC (Checking for Overfitting) ---\n")
+print(paste("Train AUC LR:", auc(roc(train_data$icu_death_flag, prob_lr_train))))
+print(paste("Train AUC RF:", auc(roc(train_data$icu_death_flag, prob_rf_train))))
+print(paste("Train AUC SVM:", auc(roc(train_data$icu_death_flag, prob_svm_train))))
+
+```
+
+# models evaluation
+```{r}
+## AUC from train data
+prob_lr_train  <- predict(model_lr,  train_data, type = "prob")$Dead
+prob_rf_train  <- predict(model_rf,  train_data, type = "prob")$Dead
+prob_svm_train <- predict(model_svm, train_data, type = "prob")$Dead
+
+cat("\n--- Training Set AUC (Checking for Overfitting) ---\n")
+print(paste("Train AUC LR:", auc(roc(train_data$icu_death_flag, prob_lr_train))))
+print(paste("Train AUC RF:", auc(roc(train_data$icu_death_flag, prob_rf_train))))
+print(paste("Train AUC SVM:", auc(roc(train_data$icu_death_flag, prob_svm_train))))
+
+## AUC from test data
+prob_lr  <- predict(model_lr,  test_data, type = "prob")$Dead
+prob_rf  <- predict(model_rf,  test_data, type = "prob")$Dead
+prob_svm <- predict(model_svm, test_data, type = "prob")$Dead
+
+roc_lr  <- roc(test_data$icu_death_flag, prob_lr)
+roc_rf  <- roc(test_data$icu_death_flag, prob_rf)
+roc_svm <- roc(test_data$icu_death_flag, prob_svm)
+
+print(paste("AUC LR: ", auc(roc_lr)))
+print(paste("AUC RF: ", auc(roc_rf)))
+print(paste("AUC SVM:", auc(roc_svm)))
+
+roc_list <- list(
+  "Logistic Regression" = roc_lr,
+  "Random Forest" = roc_rf,
+  "SVM" = roc_svm
+)
+
+ggroc(roc_list, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey") + 
+  theme_minimal() + 
+  labs(
+    title = "ROC Curve Comparison (LR vs RF vs SVM)",
+    x = "False Positive Rate (1 - Specificity)",
+    y = "True Positive Rate (Sensitivity)",
+    color = "Model Type"
+  ) +
+  scale_color_manual(values = c("blue", "red", "green"))
+
+
+## performance and confusion matrix analysis
+pred_lr  <- predict(model_lr,  test_data)
+pred_rf  <- predict(model_rf,  test_data)
+pred_svm <- predict(model_svm, test_data)
+
+cat("\n--- Logistic Regression Metrics ---\n")
+confusionMatrix(pred_lr, test_data$icu_death_flag, positive = "Dead")
+
+cat("\n--- Random Forest Metrics ---\n")
+confusionMatrix(pred_rf, test_data$icu_death_flag, positive = "Dead")
+
+cat("\n--- SVM Metrics ---\n")
+confusionMatrix(pred_svm, test_data$icu_death_flag, positive = "Dead")
+
+
+## feature importance
+plot(varImp(model_rf), top = 10, main = "Top 10 Clinical Predictors (RF)")
+
+
+## Cross-Validation ROC
+results <- resamples(list(
+  LR = model_lr, 
+  RF = model_rf, 
+  SVM = model_svm
+))
+
+bwplot(results, metric = "ROC", main = "Model Stability Comparison (Cross-Validation ROC)")
+```
+
+
+
